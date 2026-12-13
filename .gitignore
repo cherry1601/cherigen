@@ -1,0 +1,4 @@
+.env
+jobbot.db
+venv/
+*.pdf
