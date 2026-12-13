@@ -1,3 +1,5 @@
 python-telegram-bot
 pdfplumber
 python-dotenv
+google-genai
+pydantic
