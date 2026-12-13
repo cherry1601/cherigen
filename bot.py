@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 import pdfplumber
+from docx import Document
 from dotenv import load_dotenv
 from google import genai
 from pydantic import BaseModel
@@ -130,8 +131,9 @@ MENU = (
     "👤 /addprofile <name> - create a profile\n"
     "🔄 /switch <name> - change profile\n"
     "📋 /profiles - see all profiles\n"
+    "🗑 /removeprofile <name> - delete a profile\n"
     "📄 /myresume - view your saved resume\n\n"
-    "📎 Send a PDF (resume or job description)\n"
+    "📎 Send a PDF or DOCX (resume or job description)\n"
     "✍️ Or paste a job description"
 )
 
@@ -179,16 +181,64 @@ async def list_profiles(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines) or "No profiles yet. Use /addprofile <name>")
 
 
+def extract_text(filename, data):
+    """Read the text of a PDF or DOCX file."""
+    if filename.lower().endswith(".docx"):
+        doc = Document(io.BytesIO(data))
+        lines = [p.text for p in doc.paragraphs]
+        lines += [c.text for t in doc.tables for row in t.rows for c in row.cells]
+    else:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            lines = [page.extract_text() or "" for page in pdf.pages]
+    return re.sub(r"\(cid:\d+\)", "", "\n".join(lines)).strip()  # removes unreadable icons
+
+
+async def remove_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    typed = " ".join(context.args).strip()
+    user_id = update.effective_user.id
+    row = None
+    for name in (typed, typed.title(), typed.strip(" <>").title()):
+        row = db.execute("SELECT id, name FROM profiles WHERE user_id = ? AND name = ?", (user_id, name)).fetchone()
+        if row:
+            break
+    if not row:
+        await update.message.reply_text("Usage: /removeprofile <name>  (check /profiles)")
+        return
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🗑 Yes, delete", callback_data=f"del:{row[0]}"),
+        InlineKeyboardButton("Cancel", callback_data="del:no"),
+    ]])
+    await update.message.reply_text(
+        f"Delete {row[1]} and its saved resume? This can't be undone.", reply_markup=buttons
+    )
+
+
+async def delete_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    value = query.data.split(":")[1]
+    if value == "no":
+        await query.edit_message_text("Cancelled. Nothing was deleted.")
+        return
+    user_id = update.effective_user.id
+    row = db.execute("SELECT name FROM profiles WHERE id = ? AND user_id = ?", (value, user_id)).fetchone()
+    if not row:
+        await query.edit_message_text("That profile is already gone.")
+        return
+    with db:
+        db.execute("DELETE FROM active WHERE profile_id = ?", (value,))
+        db.execute("DELETE FROM profiles WHERE id = ?", (value,))
+    await query.edit_message_text(f"🗑 {row[0]} deleted. Use /switch <name> to pick a profile.")
+
+
 async def receive_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         file = await update.message.document.get_file()
         data = await file.download_as_bytearray()
-        with pdfplumber.open(io.BytesIO(data)) as pdf:
-            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
-        text = re.sub(r"\(cid:\d+\)", "", text).strip()  # removes unreadable icons
+        text = extract_text(update.message.document.file_name or "", data)
     except Exception:
         logging.exception("Could not read PDF")
-        await update.message.reply_text("I couldn't read that PDF. Please try another file.")
+        await update.message.reply_text("I couldn't read that file. Please try another PDF or DOCX.")
         return
     if not text:
         await update.message.reply_text("No text found. This looks like a scanned PDF.")
@@ -197,7 +247,7 @@ async def receive_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("📄 My resume", callback_data="resume"),
         InlineKeyboardButton("💼 Job description", callback_data="job"),
     ]])
-    question = await update.message.reply_text("What is this PDF?", reply_markup=buttons)
+    question = await update.message.reply_text("What is this file?", reply_markup=buttons)
     context.user_data[f"pdf:{question.message_id}"] = text
 
 
@@ -206,7 +256,7 @@ async def pdf_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     text = context.user_data.pop(f"pdf:{query.message.message_id}", None)
     if text is None:
-        await query.edit_message_text("That upload has expired. Please send the PDF again.")
+        await query.edit_message_text("That upload has expired. Please send the file again.")
         return
     user_id = update.effective_user.id
     if query.data == "job":
@@ -215,7 +265,7 @@ async def pdf_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     profile = active_profile(user_id)
     if not profile:
-        await query.edit_message_text("First create a profile: /addprofile <name>, then send the PDF again.")
+        await query.edit_message_text("First create a profile: /addprofile <name>, then send the file again.")
         return
     with db:
         db.execute("UPDATE profiles SET resume_text = ? WHERE id = ?", (text, profile[0]))
@@ -240,8 +290,10 @@ def main():
     app.add_handler(CommandHandler("switch", switch, filters=new))
     app.add_handler(CommandHandler("profiles", list_profiles, filters=new))
     app.add_handler(CommandHandler("myresume", my_resume, filters=new))
-    app.add_handler(MessageHandler(new & filters.Document.PDF, receive_pdf))
-    app.add_handler(CallbackQueryHandler(pdf_choice))
+    app.add_handler(MessageHandler(new & (filters.Document.PDF | filters.Document.FileExtension("docx")), receive_pdf))
+    app.add_handler(CommandHandler("removeprofile", remove_profile))
+    app.add_handler(CallbackQueryHandler(delete_choice, pattern="^del:"))
+    app.add_handler(CallbackQueryHandler(pdf_choice, pattern="^(resume|job)$"))
     app.add_handler(MessageHandler(new & filters.TEXT & ~filters.COMMAND, analyze_job))
     app.run_polling()
 
