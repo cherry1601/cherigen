@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS active (
     user_id INTEGER PRIMARY KEY,
     profile_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    profile_id INTEGER NOT NULL,
+    description TEXT NOT NULL,
+    title TEXT NOT NULL,
+    level TEXT NOT NULL,
+    missing TEXT NOT NULL,
+    applied_at TEXT,
+    UNIQUE (profile_id, description)
+);
 """)
 
 
@@ -97,12 +107,109 @@ async def run_match(message, user_id, job):
     have = [s.name for s in result.skills if s.in_resume]
     missing = [s.name + (" (must-have)" if s.must_have else "") for s in result.skills if not s.in_resume]
     company = "" if result.company.strip().lower() in ("", "unknown") else f" - {result.company}"
+    with db:  # checking the same job again updates it instead of adding a copy
+        job_id = db.execute(
+            "INSERT INTO jobs (profile_id, description, title, level, missing) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (profile_id, description) DO UPDATE SET "
+            "title = excluded.title, level = excluded.level, missing = excluded.missing "
+            "RETURNING id",
+            (profile[0], job.strip(), result.job_title + company, level,
+             "\n".join(x.name for x in result.skills if not x.in_resume)),
+        ).fetchone()[0]
+    button = InlineKeyboardMarkup([[InlineKeyboardButton("📨 I applied", callback_data=f"applied:{job_id}")]])
     await message.reply_text(
         f"👤 {profile[1]}\n💼 {result.job_title}{company}\n"
         f"Match: {level} ({percent}% of skills)\n\n"
         f"✅ You have:\n{', '.join(have) or 'None'}\n\n"
-        f"❌ Missing:\n{', '.join(missing) or 'None'}"
+        f"❌ Missing:\n{', '.join(missing) or 'None'}",
+        reply_markup=button,
     )
+
+
+async def mark_applied(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    job_id = query.data.split(":")[1]
+    row = db.execute(
+        "SELECT j.title, p.name FROM jobs j JOIN profiles p ON p.id = j.profile_id "
+        "WHERE j.id = ? AND p.user_id = ?", (job_id, update.effective_user.id)
+    ).fetchone()
+    if not row:
+        await query.answer("That job is no longer saved.")
+        return
+    with db:  # keeps the first applied date if tapped twice
+        db.execute("UPDATE jobs SET applied_at = COALESCE(applied_at, datetime('now')) WHERE id = ?", (job_id,))
+    await query.answer("Marked as applied ✅")
+    await query.edit_message_reply_markup(None)
+    await query.message.reply_text(f"✅ {row[1]} applied: {row[0]}")
+
+
+async def summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    profile = active_profile(update.effective_user.id)
+    if not profile:
+        await update.message.reply_text("Select a profile first: /switch <name>")
+        return
+    week, total, checked = db.execute(
+        "SELECT COUNT(CASE WHEN applied_at >= datetime('now', '-7 days') THEN 1 END), COUNT(applied_at), COUNT(*) "
+        "FROM jobs WHERE profile_id = ?", (profile[0],)
+    ).fetchone()
+    levels = [r[0].split()[0] for r in db.execute("SELECT level FROM jobs WHERE profile_id = ?", (profile[0],))]
+    text = (
+        f"📊 SUMMARY: {profile[1]}\n\n"
+        f"📅 Applied, last 7 days: {week}\n"
+        f"📨 Applied, total: {total}\n"
+        f"🔍 Jobs checked: {checked}\n\n"
+        f"🟢 High: {levels.count('High')}\n"
+        f"🟡 Mid: {levels.count('Mid')}\n"
+        f"🔴 Low: {levels.count('Low')}\n\n"
+    )
+    text += "Details: /applied" if total else "Tap 📨 I applied under a job to count it."
+    await update.message.reply_text(text)
+
+
+async def applied_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    profile = active_profile(update.effective_user.id)
+    if not profile:
+        await update.message.reply_text("Select a profile first: /switch <name>")
+        return
+    rows = db.execute(
+        "SELECT title, level, strftime('%d-%m-%Y', applied_at, 'localtime'), missing FROM jobs "
+        "WHERE profile_id = ? AND applied_at IS NOT NULL ORDER BY applied_at DESC", (profile[0],)
+    ).fetchall()
+    if not rows:
+        await update.message.reply_text("No applications yet. Tap 📨 I applied under a job.")
+        return
+    text = f"📨 APPLICATIONS: {profile[1]} ({len(rows)})"
+    for number, (title, level, date, missing) in enumerate(rows, 1):
+        entry = (
+            f"\n\n{number}. {title}\n"
+            f"   📅 Applied: {date}\n"
+            f"   🎯 Match: {level}\n"
+            f"   📚 Missing: {', '.join(missing.split(chr(10))) if missing else 'nothing'}"
+        )
+        if len(text) + len(entry) > 3500:  # Telegram limits message length
+            await update.message.reply_text(text)
+            text = ""
+        text += entry
+    await update.message.reply_text(text.strip())
+
+
+async def gaps(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    profile = active_profile(update.effective_user.id)
+    if not profile:
+        await update.message.reply_text("Select a profile first: /switch <name>")
+        return
+    rows = db.execute("SELECT missing FROM jobs WHERE profile_id = ?", (profile[0],)).fetchall()
+    counts, names = {}, {}
+    for (missing,) in rows:
+        for key, name in {m.lower(): m for m in missing.split("\n") if m}.items():
+            counts[key] = counts.get(key, 0) + 1
+            names[key] = name
+    if not counts:
+        await update.message.reply_text("No gaps yet. Check a few jobs first.")
+        return
+    top = sorted(counts, key=counts.get, reverse=True)[:8]
+    lines = [f"• {names[k]}: {counts[k]} of {len(rows)} jobs" for k in top]
+    await update.message.reply_text(f"📚 Skill gaps for {profile[1]}\n\n" + "\n".join(lines))
 
 
 def active_profile(user_id):
@@ -132,7 +239,10 @@ MENU = (
     "🔄 /switch <name> - change profile\n"
     "📋 /profiles - see all profiles\n"
     "🗑 /removeprofile <name> - delete a profile\n"
-    "📄 /myresume - view your saved resume\n\n"
+    "📄 /myresume - view your saved resume\n"
+    "📊 /summary - application counts\n"
+    "📨 /applied - companies and details\n"
+    "📚 /gaps - skills to learn next\n\n"
     "📎 Send a PDF or DOCX (resume or job description)\n"
     "✍️ Or paste a job description"
 )
@@ -209,7 +319,7 @@ async def remove_profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
         InlineKeyboardButton("Cancel", callback_data="del:no"),
     ]])
     await update.message.reply_text(
-        f"Delete {row[1]} and its saved resume? This can't be undone.", reply_markup=buttons
+        f"Delete {row[1]} with its resume and saved jobs? This can't be undone.", reply_markup=buttons
     )
 
 
@@ -226,6 +336,7 @@ async def delete_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("That profile is already gone.")
         return
     with db:
+        db.execute("DELETE FROM jobs WHERE profile_id = ?", (value,))
         db.execute("DELETE FROM active WHERE profile_id = ?", (value,))
         db.execute("DELETE FROM profiles WHERE id = ?", (value,))
     await query.edit_message_text(f"🗑 {row[0]} deleted. Use /switch <name> to pick a profile.")
@@ -291,7 +402,11 @@ def main():
     app.add_handler(CommandHandler("profiles", list_profiles, filters=new))
     app.add_handler(CommandHandler("myresume", my_resume, filters=new))
     app.add_handler(MessageHandler(new & (filters.Document.PDF | filters.Document.FileExtension("docx")), receive_pdf))
-    app.add_handler(CommandHandler("removeprofile", remove_profile))
+    app.add_handler(CommandHandler("removeprofile", remove_profile, filters=new))
+    app.add_handler(CommandHandler("summary", summary, filters=new))
+    app.add_handler(CommandHandler("gaps", gaps, filters=new))
+    app.add_handler(CommandHandler("applied", applied_list, filters=new))
+    app.add_handler(CallbackQueryHandler(mark_applied, pattern="^applied:"))
     app.add_handler(CallbackQueryHandler(delete_choice, pattern="^del:"))
     app.add_handler(CallbackQueryHandler(pdf_choice, pattern="^(resume|job)$"))
     app.add_handler(MessageHandler(new & filters.TEXT & ~filters.COMMAND, analyze_job))
